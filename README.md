@@ -1,8 +1,8 @@
-# counterweight
+# isoutility
 
 **Zero-dependency TypeScript primitives for asymmetric negotiation, personal valuation, and iso-utility counteroffer synthesis.**
 
-Most negotiation software is built for enterprise legal ops or academic multi-agent tournaments. `counterweight` is built for the other side of the table: an individual negotiating a high-stakes contract (employment, fellowship, lease, consulting) against a repeat-player institution.
+Most negotiation software is built for enterprise legal ops or academic multi-agent tournaments. `isoutility` is built for the other side of the table: an individual negotiating a high-stakes contract (employment, fellowship, lease, consulting) against a repeat-player institution.
 
 It runs 100% locally in the browser or Node, requires no LLM, and makes no legal judgments.
 
@@ -14,7 +14,7 @@ When an individual negotiates with an institution, standard bargaining breaks do
 2. **Risk-bearing asymmetry:** The institution is risk-neutral across hundreds of contracts. The individual is undiversified and deeply exposed to left-tail downside.
 3. **Principal-agent friction:** You are rarely negotiating with the institution's balance sheet—you are negotiating with an agent constrained by internal pay bands, precedent rules, and approval committees.
 
-`counterweight` turns qualitative contract terms and personal preferences into auditable math, letting you **bound downside risk first** and **generate band-compliant counteroffer bundles** that sit on your personal indifference curve.
+`isoutility` turns qualitative contract terms and personal preferences into auditable math, letting you **bound downside risk first** and **generate band-compliant counteroffer bundles** that sit on your personal indifference curve.
 
 ## Core primitives
 
@@ -26,7 +26,7 @@ When an individual negotiates with an institution, standard bargaining breaks do
 ## Install
 
 ```bash
-npm install counterweight
+npm install isoutility
 ```
 
 ## Use
@@ -38,7 +38,7 @@ import {
 	isoUtilityBundles,
 	exitLiability,
 	counselQuestions,
-} from "counterweight";
+} from "isoutility";
 ```
 
 Money values are plain numbers in one currency; inputs and outputs are JSON-serializable; there are no DOM, network, storage, clock or hidden-default dependencies.

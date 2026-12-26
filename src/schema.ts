@@ -13,11 +13,27 @@ export type WeightSet = {
 	normalized: Record<string, number>;
 };
 
-export type ValueFunction = {
+export type NumericValueFunction = {
 	term: string;
 	direction: "higher-better" | "lower-better";
-	/** Piecewise points [x, utility 0..1], sorted by x. */
+	/** Piecewise points [x, score 0..1]. */
 	points: [number, number][];
+};
+
+export type CategoricalValueFunction = {
+	term: string;
+	/** Explicit utility in [0, 1] keyed by String(termValue). */
+	values: Record<string, number>;
+};
+
+export type ValueFunction = NumericValueFunction | CategoricalValueFunction;
+
+export type UtilityBreakdown = {
+	utility: number;
+	contributions: Record<string, number>;
+	missingTerms: string[];
+	/** Sum of normalized weights whose terms were present and evaluable (0..1). */
+	coverage: number;
 };
 
 export type Constraint = {

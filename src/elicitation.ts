@@ -1,5 +1,5 @@
-import type { WeightSet } from "./schema";
-import { normalizeWeights } from "./utility";
+import type { ValueFunction, WeightSet } from "./schema.js";
+import { normalizeWeights, valueFunctionSpan } from "./utility.js";
 
 /**
  * SWING-style weights: the most important term gets 100 points, every other
@@ -26,15 +26,38 @@ export function mrsPrompt(
 	return `How much ${cashLabel} would make you indifferent to ${change} in ${termLabel}?`;
 }
 
-/** Convert MRS answers (term -> cash indifference) into relative weights. */
+/**
+ * Convert MRS answers (term -> cash indifference for `changeSize[term]`) into
+ * normalized MAUT swing weights.
+ *
+ * Pass `valueFnsOrSpans` (either the `ValueFunction[]` array or a
+ * `Record<string, number>` of domain spans `max - min`) whenever terms have
+ * different units (e.g. dollars vs. call nights) so each weight scales by the
+ * term's full value-function swing rather than per-unit cash alone.
+ */
 export function weightsFromMrs(
 	cashForChange: Record<string, number>,
 	changeSize: Record<string, number> = {},
+	valueFnsOrSpans?: ValueFunction[] | Record<string, number>,
 ): WeightSet {
+	const spans: Record<string, number> = {};
+	if (Array.isArray(valueFnsOrSpans)) {
+		for (const fn of valueFnsOrSpans) {
+			spans[fn.term] = valueFunctionSpan(fn);
+		}
+	} else if (valueFnsOrSpans) {
+		for (const [term, span] of Object.entries(valueFnsOrSpans)) {
+			if (Number.isFinite(span) && span > 0) spans[term] = span;
+		}
+	}
+
 	const raw: Record<string, number> = {};
 	for (const [term, cash] of Object.entries(cashForChange)) {
 		const change = Math.abs(changeSize[term] ?? 1) || 1;
-		if (Number.isFinite(cash) && cash >= 0) raw[term] = cash / change;
+		const span = spans[term] ?? 1;
+		if (Number.isFinite(cash) && cash >= 0) {
+			raw[term] = (cash / change) * span;
+		}
 	}
 	return normalizeWeights(raw);
 }

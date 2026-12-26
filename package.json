@@ -1,0 +1,19 @@
+{
+	"name": "counterweight",
+	"version": "0.1.0",
+	"description": "Zero-dependency TypeScript primitives for asymmetric negotiation, personal valuation, and iso-utility counteroffer synthesis.",
+	"license": "MIT",
+	"type": "module",
+	"sideEffects": false,
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"files": [
+		"src",
+		"README.md",
+		"LICENSE"
+	],
+	"scripts": {
+		"test": "bun test"
+	}
+}

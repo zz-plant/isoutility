@@ -1,7 +1,7 @@
 {
 	"name": "isoutility",
 	"version": "0.2.0",
-	"description": "Zero-dependency TypeScript primitives for asymmetric negotiation, personal valuation, and iso-utility counteroffer synthesis.",
+	"description": "Zero-dependency TypeScript primitives for additive valuation, preference elicitation, iso-utility synthesis, and flip-sensitivity analysis.",
 	"license": "MIT",
 	"type": "module",
 	"sideEffects": false,
@@ -26,5 +26,9 @@
 		"typecheck": "tsc -p tsconfig.build.json --noEmit",
 		"test": "bun test",
 		"prepublishOnly": "bun run build && bun test"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.2.0",
+		"typescript": "^5.7.0"
 	}
 }

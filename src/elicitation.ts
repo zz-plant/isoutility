@@ -17,15 +17,6 @@ export function swingWeights(
 	return normalizeWeights(raw);
 }
 
-/** One plain-English MRS prompt; the answer is the cash amount at indifference. */
-export function mrsPrompt(
-	termLabel: string,
-	change: string,
-	cashLabel = "additional annual base salary",
-): string {
-	return `How much ${cashLabel} would make you indifferent to ${change} in ${termLabel}?`;
-}
-
 /**
  * Convert MRS answers (term -> cash indifference for `changeSize[term]`) into
  * normalized MAUT swing weights.
@@ -61,6 +52,3 @@ export function weightsFromMrs(
 	}
 	return normalizeWeights(raw);
 }
-
-/** Descriptive alias for callers using the README vocabulary. */
-export const calibratePreferences = weightsFromMrs;

@@ -44,9 +44,3 @@ export type Constraint = {
 };
 
 export type Friction = "low" | "medium" | "high" | "very-high";
-
-export type CounselQuestion = {
-	ruleId: string;
-	text: string;
-	cites: string[];
-};

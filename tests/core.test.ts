@@ -1,17 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import {
-	counselQuestions,
-	effectiveHourlyRate,
 	evaluateTermUtility,
 	evaluateUtility,
 	evaluateUtilityBreakdown,
-	exitLiability,
 	expectedShortfall,
 	invertPiecewiseValue,
 	isoUtilityBundles,
-	mrsPrompt,
 	normalizeWeights,
 	piecewiseValue,
+	satisfiesConstraints,
 	swingWeights,
 	synthesizeIsoUtilityBundles,
 	type ValueFunction,
@@ -37,8 +34,8 @@ const valueFns: ValueFunction[] = [
 	},
 ];
 
-describe("negotiation core (backwards-compatible v0.1 baseline)", () => {
-	it("normalizes and elicits weights", () => {
+describe("valuation, MRS scaling, and inversion", () => {
+	it("normalizes and elicits SWING and MRS weights", () => {
 		expect(normalizeWeights({ a: 3, b: 1 }).normalized).toEqual({
 			a: 0.75,
 			b: 0.25,
@@ -50,77 +47,8 @@ describe("negotiation core (backwards-compatible v0.1 baseline)", () => {
 		expect(swing.normalized.call).toBeCloseTo(100 / 175);
 		const mrs = weightsFromMrs({ call: 60000 }, { call: 1 });
 		expect(mrs.normalized.call).toBe(1);
-		expect(mrsPrompt("call nights", "1 fewer night per month")).toContain(
-			"call nights",
-		);
 	});
 
-	it("evaluates additive utility and finds iso-utility bundles", () => {
-		const weights = normalizeWeights({ base: 0.5, signOn: 0.5 });
-		const base = { id: "a", name: "A", terms: { base: 550, signOn: 30 } };
-		const target = evaluateUtility(base, weights, valueFns);
-		const candidates = [
-			base,
-			{ id: "b", name: "B", terms: { base: 530, signOn: 50 } },
-			{ id: "c", name: "C", terms: { base: 580, signOn: 10 } },
-		];
-		const result = isoUtilityBundles(candidates, {
-			weights,
-			valueFns,
-			targetUtility: target,
-			tolerance: 0.08,
-			constraints: [{ term: "base", max: 560 }],
-		});
-		expect(result.bundles.map((b) => b.id)).toContain("b");
-		expect(result.bundles.every((b) => (b.terms.base as number) <= 560)).toBe(
-			true,
-		);
-		expect(result.assumptions.join(" ")).toContain("not recommendations");
-	});
-
-	it("computes exit liability, CVaR and hourly rate", () => {
-		const exit = exitLiability({
-			tailPremium: 21000,
-			tailMultiplier: 2,
-			signingBonusOriginal: 60000,
-			repaymentWindowMonths: 24,
-			monthsRemaining: 6,
-			unvestedMatch: 8400,
-			offset: 35000,
-		});
-		expect(exit.total).toBe(65400);
-		expect(exit.netAfterOffset).toBe(30400);
-		expect(expectedShortfall([-10, -20, 5, 10], 0.5)).toBe(-15);
-		expect(effectiveHourlyRate(300000, 2000)).toBe(150);
-	});
-
-	it("emits neutral counsel questions without advice words", () => {
-		const questions = counselQuestions({
-			current: {
-				noticeDays: 120,
-				tailPaidBy: "employee",
-				noncompeteMiles: 15,
-				noncompeteMonths: 24,
-			},
-			prospective: {
-				daysUntilStart: 90,
-				noseCoverage: false,
-				cliffRepaymentMonths: 24,
-				proratedRepayment: false,
-			},
-			law: { name: "Illinois", checked: "2026-12-18" },
-		});
-		expect(questions.map((q) => q.ruleId)).toEqual([
-			"notice-vs-start",
-			"tail-no-nose",
-			"noncompete-overlap",
-			"repayment-cliff",
-		]);
-		for (const q of questions) expect(q.text).not.toMatch(/should|recommend/i);
-	});
-});
-
-describe("v0.2 valuation, MRS scaling, and inversion", () => {
 	it("scales MRS weights by domain span across mixed units", () => {
 		const mixedFns: ValueFunction[] = [
 			{
@@ -154,12 +82,10 @@ describe("v0.2 valuation, MRS scaling, and inversion", () => {
 			{ baseSalary: 1, signingBonus: 1, callNights: 1 },
 			mixedFns,
 		);
-		// Full swings: base $400k, signOn $40k, call $120k -> total $560k
 		expect(weights.normalized.baseSalary).toBeCloseTo(400 / 560, 6);
 		expect(weights.normalized.signingBonus).toBeCloseTo(40 / 560, 6);
 		expect(weights.normalized.callNights).toBeCloseTo(120 / 560, 6);
 
-		// Verify indifference: +$10,000 base exactly offsets +1 call night
 		const offer1 = {
 			id: "o1",
 			name: "Offer 1",
@@ -251,7 +177,7 @@ describe("v0.2 valuation, MRS scaling, and inversion", () => {
 	});
 });
 
-describe("v0.2 iso-utility synthesis and downside bounds", () => {
+describe("iso-utility filtering, constraints, and synthesis", () => {
 	const offerFns: ValueFunction[] = [
 		{
 			term: "baseSalary",
@@ -282,6 +208,35 @@ describe("v0.2 iso-utility synthesis and downside bounds", () => {
 		baseSalary: 60,
 		signingBonus: 25,
 		callNights: 15,
+	});
+
+	it("rejects bundles missing a constrained term", () => {
+		const bundle = { id: "missing", name: "Missing", terms: { signOn: 30 } };
+		expect(
+			satisfiesConstraints(bundle, [{ term: "base", max: 560 }]),
+		).toBe(false);
+	});
+
+	it("evaluates additive utility and filters iso-utility candidates", () => {
+		const w = normalizeWeights({ base: 0.5, signOn: 0.5 });
+		const base = { id: "a", name: "A", terms: { base: 550, signOn: 30 } };
+		const target = evaluateUtility(base, w, valueFns);
+		const candidates = [
+			base,
+			{ id: "b", name: "B", terms: { base: 530, signOn: 50 } },
+			{ id: "c", name: "C", terms: { base: 580, signOn: 10 } },
+		];
+		const result = isoUtilityBundles(candidates, {
+			weights: w,
+			valueFns,
+			targetUtility: target,
+			tolerance: 0.08,
+			constraints: [{ term: "base", max: 560 }],
+		});
+		expect(result.bundles.map((b) => b.id)).toContain("b");
+		expect(result.bundles.every((b) => (b.terms.base as number) <= 560)).toBe(
+			true,
+		);
 	});
 
 	it("synthesizes band-compliant counteroffers when a term is capped", () => {
@@ -316,11 +271,111 @@ describe("v0.2 iso-utility synthesis and downside bounds", () => {
 			);
 			expect(Math.abs(entry.utility - baseU)).toBeLessThanOrEqual(0.01);
 		}
-		// Lowest-friction lever (signingBonus only) should appear first
 		expect(result.bundles[0].terms.callNights).toBe(5);
 		expect(result.bundles[0].terms.signingBonus as number).toBeGreaterThan(
 			30000,
 		);
+	});
+
+	it("synthesizes bundles using categorical levers and categorical+numeric blends", () => {
+		const mixedFns: ValueFunction[] = [
+			{
+				term: "baseSalary",
+				direction: "higher-better",
+				points: [
+					[200000, 0],
+					[400000, 1],
+				],
+			},
+			{
+				term: "signingBonus",
+				direction: "higher-better",
+				points: [
+					[0, 0],
+					[50000, 1],
+				],
+			},
+			{
+				term: "remoteAllowed",
+				values: { true: 1, false: 0 },
+			},
+		];
+		const w = normalizeWeights({
+			baseSalary: 60,
+			signingBonus: 25,
+			remoteAllowed: 15,
+		});
+		const base = {
+			id: "base",
+			name: "Base",
+			terms: { baseSalary: 320000, signingBonus: 10000, remoteAllowed: false },
+		};
+		const baseU = evaluateUtility(base, w, mixedFns);
+		const result = synthesizeIsoUtilityBundles(base, {
+			weights: w,
+			valueFns: mixedFns,
+			constraints: [{ term: "baseSalary", max: 270000 }],
+			friction: {
+				baseSalary: "very-high",
+				remoteAllowed: "low",
+				signingBonus: "medium",
+			},
+			stepSizes: { signingBonus: 1000 },
+			tolerance: 0.01,
+		});
+
+		expect(result.bundles.length).toBeGreaterThan(0);
+		expect(result.bundles.some((b) => b.terms.remoteAllowed === true)).toBe(
+			true,
+		);
+		for (const entry of result.evaluated) {
+			expect(Math.abs(entry.utility - baseU)).toBeLessThanOrEqual(0.01);
+		}
+	});
+
+	it("checks adjacent step ticks so coarse rounding does not drop valid solutions", () => {
+		const fns: ValueFunction[] = [
+			{
+				term: "salary",
+				direction: "higher-better",
+				points: [
+					[100000, 0],
+					[200000, 1],
+				],
+			},
+			{
+				term: "bonus",
+				direction: "higher-better",
+				points: [
+					[0, 0],
+					[20000, 1],
+				],
+			},
+		];
+		const w = normalizeWeights({ salary: 50, bonus: 50 });
+		const base = {
+			id: "b",
+			name: "B",
+			terms: { salary: 150000, bonus: 5000 },
+		};
+		// Capping salary at 140000 drops utility by 0.05; bonus needs +2000 (to 7000).
+		// With stepSize 5000, round(7000/5000)*5000 = 5000 (utility gap 0.05),
+		// while ceil(7000/5000)*5000 = 10000 (utility gap 0.075); test tight tolerance
+		// around a 5000 tick where floor hits exact target.
+		const target = evaluateUtility(
+			{ id: "t", name: "T", terms: { salary: 140000, bonus: 10000 } },
+			w,
+			fns,
+		);
+		const result = synthesizeIsoUtilityBundles(base, {
+			weights: w,
+			valueFns: fns,
+			constraints: [{ term: "salary", max: 140000 }],
+			stepSizes: { bonus: 5000 },
+			targetUtility: target - 0.001, // rawX slightly below 10000
+			tolerance: 0.005,
+		});
+		expect(result.bundles.some((b) => b.terms.bonus === 10000)).toBe(true);
 	});
 
 	it("enforces downside bounds before iso-utility matching", () => {
@@ -343,60 +398,14 @@ describe("v0.2 iso-utility synthesis and downside bounds", () => {
 	});
 });
 
-describe("v0.2 liabilities and domain-agnostic counsel rules", () => {
-	it("computes cliff clawbacks and supports non-medical exit costs", () => {
-		const cliff = exitLiability({
-			signingBonusOriginal: 60000,
-			repaymentWindowMonths: 24,
-			monthsRemaining: 1,
-			repaymentSchedule: "cliff",
-			additionalItems: [{ label: "Lease break fee", amount: 4500 }],
-		});
-		expect(cliff.total).toBe(64500);
-		expect(cliff.items.some((i) => i.label.includes("tail"))).toBe(false);
-		expect(cliff.items[0].label).toContain("Cliff");
-	});
-
-	it("filters non-finite inputs and supports upper-tail loss CVaR", () => {
+describe("expectedShortfall", () => {
+	it("computes lower and upper tail CVaR and filters non-finite values", () => {
+		expect(expectedShortfall([-10, -20, 5, 10], 0.5)).toBe(-15);
 		expect(
 			expectedShortfall([Number.NaN, -50, -10, 20, Infinity], 0.5),
 		).toBeCloseTo(-30, 9);
 		expect(
 			expectedShortfall([1000, 5000, 20000, 50000], 0.5, { tail: "upper" }),
 		).toBeCloseTo(35000, 9);
-	});
-
-	it("uses neutral party labels, formats partial noncompetes, and supports new + custom rules", () => {
-		const questions = counselQuestions({
-			current: {
-				tailPaidBy: "employee",
-				noncompeteMonths: 18,
-			},
-			prospective: {
-				noseCoverage: false,
-				noticeDays: 90,
-				employerNoticeDays: 30,
-				clawbackOnWithoutCause: true,
-				autoRenewNoticeDays: 60,
-			},
-			extraRules: [
-				() => ({
-					ruleId: "custom-ip",
-					text: "Does the invention assignment clause carve out prior projects?",
-					cites: ["prospective contract §8"],
-				}),
-			],
-		});
-		const byId = new Map(questions.map((q) => [q.ruleId, q]));
-		expect(byId.get("tail-no-nose")?.text).toContain("the individual");
-		expect(byId.get("tail-no-nose")?.text).not.toContain("physician");
-		expect(byId.get("noncompete-overlap")?.text).toContain("18 months");
-		expect(byId.get("noncompete-overlap")?.text).not.toContain("? miles");
-		expect(byId.get("noncompete-overlap")?.text).not.toContain("? months");
-		expect(byId.has("unilateral-notice")).toBe(true);
-		expect(byId.has("without-cause-clawback")).toBe(true);
-		expect(byId.has("auto-renew-window")).toBe(true);
-		expect(byId.has("custom-ip")).toBe(true);
-		for (const q of questions) expect(q.text).not.toMatch(/should|recommend/i);
 	});
 });

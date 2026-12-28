@@ -1,5 +1,6 @@
 import type {
 	Bundle,
+	CategoricalValueFunction,
 	Constraint,
 	Friction,
 	NumericValueFunction,
@@ -11,6 +12,7 @@ import {
 	evaluateTermUtility,
 	evaluateUtilityBreakdown,
 	invertPiecewiseValue,
+	isCategoricalValueFunction,
 	isNumericValueFunction,
 } from "./utility.js";
 
@@ -41,7 +43,6 @@ export type IsoUtilityResult = {
 	evaluated: EvaluatedBundle[];
 	targetUtility: number;
 	tolerance: number;
-	assumptions: string[];
 };
 
 export type SynthesizeIsoUtilityOptions = Omit<
@@ -62,7 +63,7 @@ export function satisfiesConstraints(
 ): boolean {
 	for (const c of constraints) {
 		const value = bundle.terms[c.term];
-		if (value === undefined) continue;
+		if (value === undefined) return false;
 		if (c.allowed && !c.allowed.includes(value)) return false;
 		if (typeof value === "number") {
 			if (c.min !== undefined && value < c.min) return false;
@@ -100,8 +101,7 @@ function canonicalTermsKey(terms: Record<string, TermValue>): string {
 
 /**
  * Pick candidate bundles whose utility sits within tolerance of targetUtility
- * and whose terms satisfy constraints and any downside bound. Returns
- * equal-utility alternatives under the reader's weights, never a recommendation.
+ * and whose terms satisfy constraints and any downside bound.
  */
 export function isoUtilityBundles(
 	candidates: Bundle[],
@@ -158,18 +158,7 @@ export function isoUtilityBundles(
 		evaluated,
 		targetUtility: options.targetUtility,
 		tolerance,
-		assumptions: [
-			"Utility is additive under the reader's stated weights.",
-			"Bundles are equal-utility alternatives within tolerance, not recommendations.",
-		],
 	};
-}
-
-function snapToStep(value: number, step: number | undefined): number {
-	if (!step || !Number.isFinite(step) || step <= 0) {
-		return Math.round(value * 100) / 100;
-	}
-	return Math.round(value / step) * step;
 }
 
 function clampNumeric(value: number, constraint?: Constraint): number {
@@ -180,9 +169,52 @@ function clampNumeric(value: number, constraint?: Constraint): number {
 }
 
 /**
+ * Returns candidate snapped values around `value` (floor, round, ceil for
+ * stepped terms, or 2-decimal rounding otherwise) so grid alignment does not
+ * silently drop valid solutions near the tolerance boundary.
+ */
+function snapCandidates(
+	value: number,
+	step: number | undefined,
+	constraint?: Constraint,
+): number[] {
+	if (!step || !Number.isFinite(step) || step <= 0) {
+		return [clampNumeric(Math.round(value * 100) / 100, constraint)];
+	}
+	const raw = [
+		Math.round(value / step) * step,
+		Math.floor(value / step) * step,
+		Math.ceil(value / step) * step,
+	].map((v) => clampNumeric(v, constraint));
+	return [...new Set(raw)];
+}
+
+function categoricalOptions(
+	fn: CategoricalValueFunction,
+	baseValue: TermValue | undefined,
+	constraint?: Constraint,
+): TermValue[] {
+	if (constraint?.allowed && constraint.allowed.length > 0) {
+		return constraint.allowed.filter(
+			(v) => evaluateTermUtility(fn, v) !== null,
+		);
+	}
+	const isBool = typeof baseValue === "boolean";
+	const out: TermValue[] = [];
+	for (const key of Object.keys(fn.values)) {
+		if (isBool && (key === "true" || key === "false")) {
+			out.push(key === "true");
+		} else {
+			out.push(key);
+		}
+	}
+	return out;
+}
+
+/**
  * Synthesize equal-utility counteroffer bundles by analytically inverting
- * piecewise ValueFunctions against constraints, friction scores, and optional
- * downside bounds.
+ * piecewise numeric ValueFunctions and searching categorical levers against
+ * constraints, friction scores, and optional downside bounds.
  */
 export function synthesizeIsoUtilityBundles(
 	base: Bundle,
@@ -203,7 +235,7 @@ export function synthesizeIsoUtilityBundles(
 	);
 	const targetUtility = options.targetUtility ?? baseBreakdown.utility;
 
-	// Build a constrained starting seed by clamping any out-of-band numeric terms.
+	// Build a constrained starting seed by clamping any out-of-band terms.
 	const seedTerms: Record<string, TermValue> = { ...base.terms };
 	const clampedTerms = new Set<string>();
 	for (const c of constraints) {
@@ -222,33 +254,81 @@ export function synthesizeIsoUtilityBundles(
 		}
 	}
 
-	const numericFns: NumericValueFunction[] = options.valueFns.filter(
-		(fn): fn is NumericValueFunction =>
-			isNumericValueFunction(fn) &&
-			(options.weights.normalized[fn.term] ?? 0) > 0,
+	const weightedFns = options.valueFns.filter(
+		(fn) => (options.weights.normalized[fn.term] ?? 0) > 0,
 	);
 
 	// Order negotiable levers from lowest to highest friction.
-	const levers = numericFns
-		.filter((fn) => !locked.has(fn.term) && !clampedTerms.has(fn.term))
-		.sort(
-			(a, b) =>
-				FRICTION_SCORE[friction[a.term] ?? "medium"] -
-					FRICTION_SCORE[friction[b.term] ?? "medium"] ||
-				a.term.localeCompare(b.term),
-		);
+	const sortLevers = <T extends ValueFunction>(fns: T[]): T[] =>
+		fns
+			.filter((fn) => !locked.has(fn.term) && !clampedTerms.has(fn.term))
+			.sort(
+				(a, b) =>
+					FRICTION_SCORE[friction[a.term] ?? "medium"] -
+						FRICTION_SCORE[friction[b.term] ?? "medium"] ||
+					a.term.localeCompare(b.term),
+			);
+
+	const numericLevers = sortLevers(
+		weightedFns.filter(isNumericValueFunction),
+	);
+	const categoricalLevers = sortLevers(
+		weightedFns.filter(isCategoricalValueFunction),
+	);
 
 	const candidates: Bundle[] = [];
-	const pushCandidate = (id: string, name: string, terms: Record<string, TermValue>) => {
+	const pushCandidate = (
+		id: string,
+		name: string,
+		terms: Record<string, TermValue>,
+	) => {
 		candidates.push({ id, name, terms });
+	};
+
+	const solveNumericOneLever = (
+		seed: Record<string, TermValue>,
+		seedPrefix: string,
+		namePrefix: string,
+		gap: number,
+		activeNumeric: NumericValueFunction[],
+	) => {
+		for (const fn of activeNumeric) {
+			const w = options.weights.normalized[fn.term] ?? 0;
+			const curVal = seed[fn.term];
+			if (w <= 0 || typeof curVal !== "number") continue;
+			const curU = evaluateTermUtility(fn, curVal);
+			if (curU === null) continue;
+			const reqU = curU + gap / w;
+			if (reqU < -1e-6 || reqU > 1 + 1e-6) continue;
+			const rawX = invertPiecewiseValue(fn, Math.min(1, Math.max(0, reqU)));
+			if (rawX === null) continue;
+			const snappedVals = snapCandidates(
+				rawX,
+				stepSizes[fn.term],
+				constraintByTerm.get(fn.term),
+			);
+			for (let k = 0; k < snappedVals.length; k++) {
+				const nextTerms = { ...seed, [fn.term]: snappedVals[k] };
+				pushCandidate(
+					`${seedPrefix}-${fn.term}-${k}`,
+					`${namePrefix}${fn.term}`,
+					nextTerms,
+				);
+			}
+		}
 	};
 
 	const solveFromSeed = (
 		seed: Record<string, TermValue>,
 		seedPrefix: string,
-		activeLevers: NumericValueFunction[],
+		activeNumeric: NumericValueFunction[],
+		activeCategorical: CategoricalValueFunction[],
 	) => {
-		const seedBundle: Bundle = { id: seedPrefix, name: seedPrefix, terms: seed };
+		const seedBundle: Bundle = {
+			id: seedPrefix,
+			name: seedPrefix,
+			terms: seed,
+		};
 		const currentUtility = evaluateUtilityBreakdown(
 			seedBundle,
 			options.weights,
@@ -260,32 +340,46 @@ export function synthesizeIsoUtilityBundles(
 			pushCandidate(seedPrefix, seedPrefix, seed);
 		}
 
-		// 1-lever exact inversion
-		for (const fn of activeLevers) {
-			const w = options.weights.normalized[fn.term] ?? 0;
-			const curVal = seed[fn.term];
-			if (w <= 0 || typeof curVal !== "number") continue;
-			const curU = evaluateTermUtility(fn, curVal);
+		// 1-lever numeric exact inversion
+		solveNumericOneLever(seed, seedPrefix, "Adjust ", gap, activeNumeric);
+
+		// 1-lever categorical flip + 2-lever categorical + numeric blend
+		for (const catFn of activeCategorical) {
+			const wCat = options.weights.normalized[catFn.term] ?? 0;
+			const curVal = seed[catFn.term];
+			if (wCat <= 0 || curVal === undefined) continue;
+			const curU = evaluateTermUtility(catFn, curVal);
 			if (curU === null) continue;
-			const reqU = curU + gap / w;
-			if (reqU < -1e-6 || reqU > 1 + 1e-6) continue;
-			const rawX = invertPiecewiseValue(fn, Math.min(1, Math.max(0, reqU)));
-			if (rawX === null) continue;
-			const snapped = snapToStep(rawX, stepSizes[fn.term]);
-			const nextTerms = { ...seed, [fn.term]: snapped };
-			pushCandidate(
-				`${seedPrefix}-${fn.term}`,
-				`Adjust ${fn.term}`,
-				nextTerms,
+			const opts = categoricalOptions(
+				catFn,
+				curVal,
+				constraintByTerm.get(catFn.term),
 			);
+			for (const opt of opts) {
+				if (opt === curVal) continue;
+				const nextU = evaluateTermUtility(catFn, opt);
+				if (nextU === null) continue;
+				const nextTerms = { ...seed, [catFn.term]: opt };
+				const catPrefix = `${seedPrefix}-${catFn.term}-${String(opt)}`;
+				pushCandidate(catPrefix, `Set ${catFn.term}=${String(opt)}`, nextTerms);
+
+				const remainingGap = gap - wCat * (nextU - curU);
+				solveNumericOneLever(
+					nextTerms,
+					catPrefix,
+					`Set ${catFn.term}=${String(opt)} + `,
+					remainingGap,
+					activeNumeric,
+				);
+			}
 		}
 
-		// 2-lever blended inversions (25/75, 50/50, 75/25)
+		// 2-lever numeric blended inversions (50/50, 25/75, 75/25)
 		const splits = [0.5, 0.25, 0.75];
-		for (let i = 0; i < activeLevers.length; i++) {
-			for (let j = i + 1; j < activeLevers.length; j++) {
-				const fnA = activeLevers[i];
-				const fnB = activeLevers[j];
+		for (let i = 0; i < activeNumeric.length; i++) {
+			for (let j = i + 1; j < activeNumeric.length; j++) {
+				const fnA = activeNumeric[i];
+				const fnB = activeNumeric[j];
 				const wA = options.weights.normalized[fnA.term] ?? 0;
 				const wB = options.weights.normalized[fnB.term] ?? 0;
 				const valA = seed[fnA.term];
@@ -313,31 +407,53 @@ export function synthesizeIsoUtilityBundles(
 					) {
 						continue;
 					}
-					const xA = invertPiecewiseValue(fnA, Math.min(1, Math.max(0, reqA)));
-					const xB = invertPiecewiseValue(fnB, Math.min(1, Math.max(0, reqB)));
-					if (xA === null || xB === null) continue;
-					const nextTerms = {
-						...seed,
-						[fnA.term]: snapToStep(xA, stepSizes[fnA.term]),
-						[fnB.term]: snapToStep(xB, stepSizes[fnB.term]),
-					};
-					pushCandidate(
-						`${seedPrefix}-${fnA.term}-${fnB.term}-${Math.round(split * 100)}`,
-						`Blend ${fnA.term} + ${fnB.term}`,
-						nextTerms,
+					const xA = invertPiecewiseValue(
+						fnA,
+						Math.min(1, Math.max(0, reqA)),
 					);
+					const xB = invertPiecewiseValue(
+						fnB,
+						Math.min(1, Math.max(0, reqB)),
+					);
+					if (xA === null || xB === null) continue;
+					const snapsA = snapCandidates(
+						xA,
+						stepSizes[fnA.term],
+						constraintByTerm.get(fnA.term),
+					);
+					const snapsB = snapCandidates(
+						xB,
+						stepSizes[fnB.term],
+						constraintByTerm.get(fnB.term),
+					);
+					for (let a = 0; a < snapsA.length; a++) {
+						for (let b = 0; b < snapsB.length; b++) {
+							const nextTerms = {
+								...seed,
+								[fnA.term]: snapsA[a],
+								[fnB.term]: snapsB[b],
+							};
+							pushCandidate(
+								`${seedPrefix}-${fnA.term}-${fnB.term}-${Math.round(split * 100)}-${a}-${b}`,
+								`Blend ${fnA.term} + ${fnB.term}`,
+								nextTerms,
+							);
+						}
+					}
 				}
 			}
 		}
 	};
 
-	if (clampedTerms.size > 0 || Math.abs(targetUtility - baseBreakdown.utility) > tolerance) {
-		solveFromSeed(seedTerms, "constrained", levers);
+	if (
+		clampedTerms.size > 0 ||
+		Math.abs(targetUtility - baseBreakdown.utility) > tolerance
+	) {
+		solveFromSeed(seedTerms, "constrained", numericLevers, categoricalLevers);
 	} else {
 		// Base already satisfies constraints; generate lower-friction trades by
-		// nudging higher-friction terms toward the institution's side and solving
-		// for compensating lower-friction levers.
-		const sortedByHighFriction = [...levers].sort(
+		// nudging higher-friction terms down and solving for compensating levers.
+		const sortedByHighFriction = [...numericLevers].sort(
 			(a, b) =>
 				FRICTION_SCORE[friction[b.term] ?? "medium"] -
 				FRICTION_SCORE[friction[a.term] ?? "medium"],
@@ -352,17 +468,21 @@ export function synthesizeIsoUtilityBundles(
 				if (nudgedU < 0) continue;
 				const nudgedX = invertPiecewiseValue(giveFn, nudgedU);
 				if (nudgedX === null) continue;
-				const snapped = clampNumeric(
-					snapToStep(nudgedX, stepSizes[giveFn.term]),
+				const snapped = snapCandidates(
+					nudgedX,
+					stepSizes[giveFn.term],
 					constraintByTerm.get(giveFn.term),
-				);
+				)[0];
 				if (snapped === curVal) continue;
 				const nudgedSeed = { ...seedTerms, [giveFn.term]: snapped };
-				const otherLevers = levers.filter((fn) => fn.term !== giveFn.term);
+				const otherNumeric = numericLevers.filter(
+					(fn) => fn.term !== giveFn.term,
+				);
 				solveFromSeed(
 					nudgedSeed,
 					`trade-${giveFn.term}-${Math.round(drop * 100)}`,
-					otherLevers,
+					otherNumeric,
+					categoricalLevers,
 				);
 			}
 		}
@@ -384,6 +504,3 @@ export function synthesizeIsoUtilityBundles(
 		base,
 	);
 }
-
-/** Descriptive alias for callers using the README vocabulary. */
-export const generateIsoUtilityBundles = isoUtilityBundles;
